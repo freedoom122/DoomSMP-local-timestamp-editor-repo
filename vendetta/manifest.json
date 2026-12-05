@@ -1,0 +1,11 @@
+{
+  "name": "Local Timestamp Editor",
+  "description": "Show a date and time of your choice for individual messages, and move them to that place in the chat, on this device only. Message data on Discord's servers is never changed.",
+  "authors": [
+    {
+      "name": "Local Timestamp Editor contributors"
+    }
+  ],
+  "main": "index.js",
+  "hash": "322f4a5cdf6f97e7d1491ddcd021df729df321595f95e56805b124165ee9f4ad"
+}
