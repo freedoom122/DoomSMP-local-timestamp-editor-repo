@@ -6,7 +6,7 @@
     // (`vendetta`) that legacy Revenge hands to plugins.
     // ---------------------------------------------------------------------------
     var __PLUGIN_ID = "dev.local-timestamp-editor.plugin";
-    var __PLUGIN_VERSION = "1.2.7";
+    var __PLUGIN_VERSION = "1.2.8";
     var revenge = function(V) {
         var M = V && V.metro || {};
         var common = M.common || {};
@@ -222,18 +222,15 @@
             } catch (e) {}
             return runtime;
         }
+        function createWithKey(type, props, key) {
+            return React.createElement(type, key === undefined ? props : Object.assign({}, props, {
+                key: key
+            }));
+        }
         var fallbackRuntime = {
             Fragment: React && React.Fragment,
-            jsx: function jsx(type, props, key) {
-                return React.createElement(type, key === undefined ? props : Object.assign({}, props, {
-                    key: key
-                }));
-            },
-            jsxs: function jsxs(type, props, key) {
-                return React.createElement(type, key === undefined ? props : Object.assign({}, props, {
-                    key: key
-                }));
-            }
+            jsx: createWithKey,
+            jsxs: createWithKey
         };
         var reactApi = {
             React: React,
@@ -332,6 +329,11 @@
                 common: {
                     logger: {
                         Logger: Logger
+                    },
+                    flux: {
+                        get Dispatcher () {
+                            return common.FluxDispatcher;
+                        }
                     }
                 },
                 design: {
@@ -739,6 +741,153 @@
         function isIsoTimestamp(value) {
             return typeof value === "string" && value.length <= 40 && IsoTimestampPattern.test(value);
         }
+        function readInstantMs(value) {
+            try {
+                if (value === null || value === void 0) return void 0;
+                var ms;
+                if (typeof value === "string") ms = isIsoTimestamp(value) ? Date.parse(value) : Number.NaN;
+                else if (typeof value === "number") ms = value;
+                else if (value instanceof Date) ms = value.getTime();
+                else if (typeof value === "object" && typeof value.valueOf === "function") ms = value.valueOf();
+                return typeof ms === "number" && Number.isFinite(ms) && ms >= MinEpochMs && ms <= MaxEpochMs ? ms : void 0;
+            } catch (error) {
+                return void 0;
+            }
+        }
+        function snowflakeMs(id) {
+            if (!isSnowflake(id)) return void 0;
+            var ms = Math.floor(Number(id) / 4194304) + 14200704e5;
+            return Number.isFinite(ms) && ms >= MinEpochMs && ms <= MaxEpochMs ? ms : void 0;
+        }
+        function messageInstantMs(message) {
+            return readInstantMs(message.timestamp) ?? snowflakeMs(message.id);
+        }
+        function describeType(value) {
+            if (value === null) return "null";
+            if (typeof value !== "object") return typeof value;
+            return value instanceof Date ? "Date" : value.constructor && value.constructor.name || "object";
+        }
+        function convertTimestamp(original, ms) {
+            try {
+                if (original && typeof original === "object" && typeof original.clone === "function" && typeof original.add === "function" && typeof original.valueOf === "function") {
+                    var current = original.valueOf();
+                    if (typeof current === "number" && Number.isFinite(current)) {
+                        var moved = original.clone().add(ms - current, "milliseconds");
+                        if (moved && moved.valueOf() === ms) return moved;
+                    }
+                }
+                if (original instanceof Date) return new Date(ms);
+                if (typeof original === "number") return ms;
+                if (typeof original === "string") return toIsoString(ms);
+            } catch (error) {}
+            return void 0;
+        }
+        function withTimestamp(message, timestamp) {
+            var descriptors = Object.getOwnPropertyDescriptors(message);
+            descriptors.timestamp = {
+                value: timestamp,
+                writable: true,
+                enumerable: true,
+                configurable: true
+            };
+            return Object.create(Object.getPrototypeOf(message), descriptors);
+        }
+        var messageCopies = /* @__PURE__ */ new WeakMap();
+        function copyWithInstant(message, instant, converted) {
+            var hit = messageCopies.get(message);
+            if (hit && hit.instant === instant) return hit.copy;
+            var copy = withTimestamp(message, converted);
+            messageCopies.set(message, {
+                instant,
+                copy
+            });
+            return copy;
+        }
+        var pendingRefresh = /* @__PURE__ */ new Set();
+        var guildByChannel = /* @__PURE__ */ new Map();
+        var menuDiag = {
+            hookFound: false,
+            opened: 0,
+            added: 0,
+            note: ""
+        };
+        function noteMenu(note) {
+            menuDiag.note = note;
+        }
+        function findRecord(source, channelId, messageId) {
+            if (!isSnowflake(messageId)) return void 0;
+            if (isSnowflake(channelId)) return source.lookup(channelId, messageId);
+            return typeof source.lookupById === "function" ? source.lookupById(messageId) : void 0;
+        }
+        function refreshMessage(channelId, messageId) {
+            try {
+                var dispatcher = revenge.discord.common.flux?.Dispatcher;
+                if (!dispatcher || typeof dispatcher.dispatch !== "function") return false;
+                if (pendingRefresh.size > 500) pendingRefresh.clear();
+                pendingRefresh.add(messageId);
+                dispatcher.dispatch({
+                    type: "MESSAGE_UPDATE",
+                    guildId: guildByChannel.get(channelId),
+                    message: {
+                        id: messageId,
+                        channel_id: channelId
+                    }
+                });
+                return true;
+            } catch (error) {
+                return false;
+            }
+        }
+        function markRefreshed(row) {
+            if (pendingRefresh.size === 0 || !isRecord(row) || row.type !== MessageRowType) return;
+            var id = isRecord(row.message) ? row.message.id : void 0;
+            if (typeof id === "string" && pendingRefresh.delete(id)) row.changeType = 2;
+        }
+        function swapInputMessage(input, source, stats, settings) {
+            if (!source.hasAny() || !isRecord(input)) return void 0;
+            var message = input.message;
+            if (!isRecord(message) || !isSnowflake(message.id)) return void 0;
+            var channelId = channelIdOf(message, input.channelId ?? input.channel_id);
+            var record = findRecord(source, channelId, message.id);
+            if (!record) return void 0;
+            var instant = effectiveTimestampMs(record, settings);
+            if (readInstantMs(message.timestamp) === instant) return void 0;
+            var converted = convertTimestamp(message.timestamp, instant);
+            if (converted === void 0) {
+                stats.skipped++;
+                return void 0;
+            }
+            input.message = copyWithInstant(message, instant, converted);
+            stats.rowOverrides++;
+            return message;
+        }
+        function overrideObjectMessage(args, props, nested, source, stats, settings) {
+            var original = nested.timestamp;
+            if (original === null || typeof original !== "object") {
+                if (typeof original === "string") stats.skipped++;
+                return args;
+            }
+            var channelId = channelIdOf(nested, props.channelId ?? props.channel_id);
+            var record = findRecord(source, channelId, nested.id);
+            if (!record) return args;
+            var instant = effectiveTimestampMs(record, settings);
+            if (readInstantMs(original) === instant) return args;
+            var converted = convertTimestamp(original, instant);
+            if (converted === void 0) {
+                stats.skipped++;
+                return args;
+            }
+            try {
+                args[1] = {
+                    ...props,
+                    message: copyWithInstant(nested, instant, converted)
+                };
+                stats.propsOverrides++;
+            } catch (error) {
+                noteFailure(stats, error);
+            }
+            return args;
+        }
         function noteFailure(stats, error) {
             stats.failures++;
             stats.lastFailure = describeError(error);
@@ -817,13 +966,12 @@
             var message = item.message;
             if (!isRecord(message) || !isSnowflake(message.id)) return void 0;
             var channelId = channelIdOf(message, item.channelId);
-            if (!isSnowflake(channelId)) return void 0;
-            var record = source.lookup(channelId, message.id);
-            var instant = record ? effectiveTimestampMs(record, settings) : isIsoTimestamp(message.timestamp) ? Date.parse(message.timestamp) : Number.NaN;
+            var record = findRecord(source, channelId, message.id);
+            var instant = record ? effectiveTimestampMs(record, settings) : messageInstantMs(message) ?? Number.NaN;
             if (!Number.isFinite(instant)) return void 0;
             return {
                 index,
-                channelId,
+                channelId: isSnowflake(channelId) ? channelId : "",
                 instant,
                 overridden: record !== void 0
             };
@@ -901,10 +1049,7 @@
             if (!isRecord(props)) return args;
             var nested = props.message;
             if (isRecord(nested) && typeof nested.id === "string") {
-                if (!isIsoTimestamp(nested.timestamp)) {
-                    if (typeof nested.timestamp === "string") stats.skipped++;
-                    return args;
-                }
+                if (!isIsoTimestamp(nested.timestamp)) return overrideObjectMessage(args, props, nested, source, stats, settings);
                 var channelId = channelIdOf(nested, props.channelId ?? props.channel_id);
                 if (!isSnowflake(channelId)) return args;
                 var record = source.lookup(channelId, nested.id);
@@ -984,13 +1129,39 @@
                     var prototype = module?.prototype;
                     if (!prototype || typeof prototype.generate !== "function") return;
                     var rowOk = register("the message row override", function() {
-                        return (0, import_patcher.after)(prototype, "generate", function(_args, row) {
-                            if (options.rowStrategyEnabled()) {
-                                try {
-                                    applyRowOverride(row, options.source, options.stats, options.settings());
-                                } catch (error) {
-                                    options.onError("Failed to apply a timestamp override to a message row", error);
+                        return (0, import_patcher.instead)(prototype, "generate", function(args, original, self) {
+                            var input = args[0];
+                            var restore;
+                            try {
+                                if (options.rowStrategyEnabled()) restore = swapInputMessage(input, options.source, options.stats, options.settings());
+                            } catch (error) {
+                                restore = void 0;
+                                options.onError("Failed to apply a timestamp override before building a message row", error);
+                            }
+                            var receiver = self !== void 0 ? self : this;
+                            var row;
+                            try {
+                                row = Reflect.apply(original, receiver, args);
+                            } catch (error) {
+                                if (restore === void 0) throw error;
+                                input.message = restore;
+                                restore = void 0;
+                                options.onError("Discord could not build a row with the new timestamp, so the original is shown", error);
+                                row = Reflect.apply(original, receiver, args);
+                            } finally{
+                                if (restore !== void 0) {
+                                    try {
+                                        input.message = restore;
+                                    } catch (error) {}
                                 }
+                            }
+                            try {
+                                if (options.rowStrategyEnabled()) {
+                                    applyRowOverride(row, options.source, options.stats, options.settings());
+                                    markRefreshed(row);
+                                }
+                            } catch (error) {
+                                options.onError("Failed to apply a timestamp override to a message row", error);
                             }
                             return row;
                         });
@@ -1743,13 +1914,18 @@
                         try {
                             var props = args[0];
                             var group = props ? timestampActions(props) : void 0;
-                            if (group) tree = appendToActionSheet(tree, group);
+                            if (group) {
+                                var next = appendToActionSheet(tree, group);
+                                if (next === tree) noteMenu("the menu layout was not recognised, so nothing could be added");
+                                tree = next;
+                            }
                         } catch (error) {
                             options.onError("Failed to add the timestamp action to the message menu", error);
                         }
                         return tree;
                     });
                     if (typeof unpatch === "function") unpatches.push(unpatch);
+                    menuDiag.hookFound = true;
                 }, {
                     returnNamespace: true
                 });
@@ -1769,16 +1945,35 @@
             };
         }
         function timestampActions(props) {
+            menuDiag.opened++;
             var context = pluginContext();
-            var message = props.message;
-            if (!context || !context.store.loaded || !isRecord(message)) return void 0;
+            var message = props?.message;
+            if (!context || !context.store.loaded) {
+                noteMenu("the plugin was still loading");
+                return void 0;
+            }
+            if (!isRecord(message)) {
+                noteMenu("the menu had no message");
+                return void 0;
+            }
             var channelId = channelIdOf(message, props.channelId ?? props.channel_id ?? props.channel?.id);
-            if (!isSnowflake(message.id) || !isSnowflake(channelId)) return void 0;
-            if (typeof message.timestamp !== "string") return void 0;
+            if (!isSnowflake(message.id) || !isSnowflake(channelId)) {
+                noteMenu("could not read the message or channel id");
+                return void 0;
+            }
+            var originalMs = messageInstantMs(message);
+            if (originalMs === void 0) {
+                noteMenu(`could not read the message time (timestamp is ${describeType(message.timestamp)})`);
+                return void 0;
+            }
+            var guildId = props.channel?.guild_id ?? props.channel?.guildId ?? props.guildId;
+            if (typeof guildId === "string" && guildId) guildByChannel.set(channelId, guildId);
             var id = message.id;
             var record = context.store.lookup(channelId, id);
             var settings = normaliseSettings(context.storage.cache);
             var { authorName, content } = previewOf(message);
+            menuDiag.added++;
+            noteMenu("Edit timestamp was added to the menu");
             return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)(import_design2.Design.ActionSheetRow?.Group ?? import_jsx_runtime2.Fragment, {
                 children: [
                     /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(import_design2.Design.ActionSheetRow, {
@@ -1789,7 +1984,7 @@
                             return openTimestampEditor({
                                 channelId,
                                 messageId: id,
-                                originalTimestamp: record?.originalTimestamp ?? message.timestamp,
+                                originalTimestamp: record?.originalTimestamp ?? toIsoString(originalMs),
                                 authorName,
                                 content
                             });
@@ -1862,6 +2057,13 @@
                 }
             };
         }
+        function isNamedActionSheet(type) {
+            try {
+                return (typeof type === "function" || typeof type === "object" && type !== null) && (type.displayName === "ActionSheet" || type.name === "ActionSheet");
+            } catch (error) {
+                return false;
+            }
+        }
         function findActionSheet(element) {
             if (!element || typeof element !== "object") return void 0;
             if (Array.isArray(element)) {
@@ -1872,7 +2074,8 @@
                 return void 0;
             }
             var candidate = element;
-            if (candidate.type === import_design2.Design.ActionSheet) return candidate;
+            var sheetType = import_design2.Design.ActionSheet;
+            if (sheetType != null && candidate.type === sheetType || isNamedActionSheet(candidate.type)) return candidate;
             return findActionSheet(candidate.props?.children);
         }
         // plugins/local-timestamp-editor/js/storage.ts
@@ -2000,6 +2203,7 @@
             var writeFailures = 0;
             var lastWriteError;
             var writeChain = Promise.resolve();
+            var idIndex = null;
             function snapshot() {
                 var overrides = {};
                 for (var key of [
@@ -2011,6 +2215,7 @@
                 };
             }
             function notify() {
+                idIndex = null;
                 for (var listener of listeners){
                     try {
                         listener();
@@ -2052,6 +2257,7 @@
                     } catch (error) {
                         records.clear();
                         for (var [key, record] of previous)records.set(key, record);
+                        idIndex = null;
                         writeFailures++;
                         lastWriteError = error instanceof Error ? error.message : String(error);
                         events.onError("Failed to save timestamp overrides", error);
@@ -2089,6 +2295,7 @@
                     return;
                 }
                 for (var [key, record] of Object.entries(result.document.overrides))records.set(key, record);
+                idIndex = null;
                 if (dropped) events.log(`Ignored ${dropped} unreadable stored override(s); the rest were loaded.`);
                 loaded = true;
                 if (migratedFrom !== void 0) {
@@ -2126,6 +2333,14 @@
                 lookup (channelId, messageId) {
                     if (!isSnowflake(channelId) || !isSnowflake(messageId)) return void 0;
                     return records.get(overrideKey(channelId, messageId));
+                },
+                lookupById (messageId) {
+                    if (!isSnowflake(messageId)) return void 0;
+                    if (idIndex === null) {
+                        idIndex = /* @__PURE__ */ new Map();
+                        for (var record of records.values())if (!idIndex.has(record.messageId)) idIndex.set(record.messageId, record);
+                    }
+                    return idIndex.get(messageId);
                 },
                 list () {
                     return [
@@ -2459,6 +2674,10 @@
                                 subLabel: `${context.stats.rowOverrides} on message rows, ${context.stats.propsOverrides} on rendered props, ${context.stats.listReorders} list move(s).`
                             }),
                             /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(import_design3.Design.TableRow, {
+                                label: "Message menu",
+                                subLabel: `${menuDiag.hookFound ? "Hook installed" : "Hook not installed yet"}; opened ${menuDiag.opened} time(s), added ${menuDiag.added} time(s).${menuDiag.note ? " Last: " + menuDiag.note + "." : ""}`
+                            }),
+                            /* @__PURE__ */ (0, import_jsx_runtime3.jsx)(import_design3.Design.TableRow, {
                                 label: "Storage",
                                 subLabel: `Schema ${SchemaVersion}, ${diagnostics.size} record(s)${diagnostics.dropped ? `, ${diagnostics.dropped} ignored` : ""}${diagnostics.loadFailed ? ", storage read failed (read-only)" : ""}${diagnostics.writeFailures ? `, ${diagnostics.writeFailures} failed write(s)` : ""}.`
                             }),
@@ -2575,6 +2794,33 @@
                 }));
                 setPluginContext(context);
                 await store.load();
+                var keyOf = function keyOf(record) {
+                    return `${record.channelId}:${record.messageId}`;
+                };
+                var known = new Map(store.list().map(function(record) {
+                    return [
+                        keyOf(record),
+                        record
+                    ];
+                }));
+                cleanup(store.subscribe(function() {
+                    try {
+                        var next = new Map(store.list().map(function(record) {
+                            return [
+                                keyOf(record),
+                                record
+                            ];
+                        }));
+                        for (var [key, record] of next){
+                            var before = known.get(key);
+                            if (before !== record) refreshMessage(record.channelId, record.messageId);
+                        }
+                        for (var [key1, record1] of known)if (!next.has(key1)) refreshMessage(record1.channelId, record1.messageId);
+                        known = next;
+                    } catch (error) {
+                        logger.error("Could not refresh messages after a change", error);
+                    }
+                }));
                 if (plugin2.startedLate) logger.log("Started after the initial startup sequence; the message menu is available now and overrides take effect on the next render.");
                 logger.log(`Loaded with ${store.size} override(s); message row hook ${display.rowPatched ? "active" : "not found yet"}, ${display.propsHooks} of 3 prop hooks active.`);
             },
